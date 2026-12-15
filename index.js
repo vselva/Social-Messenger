@@ -216,8 +216,10 @@ const CONFIG = {
 };
 
 // ============== MAIN CODE ==============
-// WPP must be injected before WhatsApp Web loads so it can hook the module loader
-const wppCode = fs.readFileSync(WA_JS_PATH, 'utf8');
+// WPP must be injected before WhatsApp Web loads so it can hook the module loader.
+// Skipped on the /login/ route: wa-js breaks WhatsApp's lightweight QR page there (socket stays OPENING).
+const wppCode = `if (!location.pathname.startsWith('/login')) {\n${fs.readFileSync(WA_JS_PATH, 'utf8')}\n}`;
+let loggedInWithQr = false;
 
 const client = new Client({
     authStrategy: new LocalAuth(),
@@ -558,6 +560,7 @@ function validateLanguageConfig(lang, config, folder) {
 
 // Display QR code for login
 client.on('qr', (qr) => {
+    loggedInWithQr = true;
     stopSpinner();
     console.log('\n📱 Scan this QR code with WhatsApp:\n');
     qrcode.generate(qr, { small: true });
@@ -577,6 +580,11 @@ client.once('ready', async () => {
 
     // Verify WPP loaded (injected via evalOnNewDoc before WhatsApp Web)
     const wppReady = await client.pupPage.evaluate(() => !!(window.WPP && window.WPP.status));
+    if (!wppReady && loggedInWithQr) {
+        console.log('✅ Logged in and session saved. Please run the same command again to continue.');
+        await client.destroy();
+        process.exit(0);
+    }
     if (!wppReady) throw new Error('WA-JS failed to initialize — was not injected before page load');
     console.log('✅ WA-JS ready!\n');
 
@@ -803,6 +811,9 @@ async function sendToStatus(contentFolder) {
     console.log('✅ All configurations validated successfully!\n');
     console.log('📤 Posting to status...\n');
 
+    await client.pupPage.evaluate(installStatusReshareHook);
+    const reshareCount = () => client.pupPage.evaluate(() => window.__statusReshareCount || 0);
+
     let allSuccess = true;
 
     // Post each language status (Tamil first, then English)
@@ -832,6 +843,7 @@ async function sendToStatus(contentFolder) {
             const mimeType = ext === '.png' ? 'image/png' : 'image/jpeg';
             const base64DataUrl = `data:${mimeType};base64,${imageBuffer.toString('base64')}`;
 
+            const reshareCountBefore = await reshareCount();
             let ack;
             for (let attempt = 1; ; attempt++) {
                 console.log(`📝 Posting image to status via WPP${attempt > 1 ? ` (attempt ${attempt}/${STATUS_MAX_ATTEMPTS})` : ''}...`);
@@ -846,7 +858,10 @@ async function sendToStatus(contentFolder) {
                 }
             }
 
-            console.log(`✅ ${langConfig.name.toUpperCase()} status posted - confirmed by WhatsApp server (ack ${ack})\n`);
+            console.log(`✅ ${langConfig.name.toUpperCase()} status posted - confirmed by WhatsApp server (ack ${ack})`);
+            console.log((await reshareCount()) > reshareCountBefore
+                ? '   🔁 Viewers can reshare it\n'
+                : '   ⚠️  Posted without the share option - WhatsApp Web may have changed\n');
             markSent(contentFolder, progressKey.status(langConfig.name));
         } catch (error) {
             console.log(`❌ Failed to post ${langConfig.name} status: ${error.message}\n`);
@@ -872,6 +887,37 @@ async function sendToStatus(contentFolder) {
 
 const STATUS_MAX_ATTEMPTS = 2;
 const STATUS_CONFIRM_TIMEOUT_MS = 180000;
+
+// Runs inside the WhatsApp Web page. The phone's "allow sharing" sends a status with
+// canBeReshared=true, but WhatsApp Web hard-codes it to false on every status it posts, so flip
+// it just before WhatsApp builds the outgoing message, and count the statuses that really went
+// out with the flag so the caller can report it.
+function installStatusReshareHook() {
+    let outgoing = null;
+    try {
+        outgoing = window.require('WAWebOutgoingMessage');
+    } catch (error) {
+        // Module renamed by a WhatsApp Web update: statuses still post, just without the share option
+    }
+    const original = outgoing && outgoing.createOutgoingMessageProtobuf;
+    if (typeof original !== 'function' || !outgoing.OutgoingMessageOriginType) return;
+
+    const hasReshareFlag = (node, depth) => {
+        if (!node || typeof node !== 'object' || ArrayBuffer.isView(node) || depth > 5) return false;
+        if (node.featureEligibilities && node.featureEligibilities.canBeReshared === true) return true;
+        return Object.values(node).some(value => hasReshareFlag(value, depth + 1));
+    };
+
+    window.__statusReshareCount = 0;
+    outgoing.createOutgoingMessageProtobuf = function (origin, record) {
+        const msg = record && record.data;
+        const ourStatus = origin === outgoing.OutgoingMessageOriginType.Status && msg && msg.canBeReshared === false;
+        if (ourStatus) msg.canBeReshared = true;
+        const proto = original.apply(this, arguments);
+        if (ourStatus && hasReshareFlag(proto, 0)) window.__statusReshareCount++;
+        return proto;
+    };
+}
 
 // Post one image to WhatsApp Status and wait until WhatsApp's SERVER has acknowledged it
 // (message ack > 0). Returns that ack; throws if it never arrives.
